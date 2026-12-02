@@ -217,23 +217,37 @@ def test_a_word_is_selected_whole_or_not_at_all():
             assert pieces.min() == pieces.max(), "a word was selected in part"
 
 
-def test_special_tokens_are_never_selected_but_are_always_read():
-    """``[CLS]`` is not a word, so it is not a choice, and it is never dropped.
+def test_special_tokens_are_never_selected_and_the_predictor_does_not_read_them():
+    """``[CLS]`` is not a word, so it is not a choice, and not an input either.
 
-    Removing it from the input would keep it unselectable, at the cost of
-    running a pretrained encoder off the distribution it was trained on.
+    A special token is in every input whatever the selector kept. Read by the
+    predictor, it carries what the highlight left out: an empty highlight
+    over a longer clause reaches the special token at the end through more
+    zeroed steps, and the prediction follows the length.
     """
     Registry.build(directory=Path(pyhighlights.__file__).parent)
-    model = Registry.from_key(GRU_FR)
     collator = HighlightCollator(SpecialTokenTokenizer())
-    batch = collator([HighlightExample(0, ["great", "stay"], 1, [1, 0])])
-
+    batch = collator(
+        [
+            HighlightExample(0, ["great", "stay"], 1, [1, 0]),
+            HighlightExample(1, ["great", "stay", "great", "stay"], 0, [0, 0, 0, 0]),
+        ]
+    )
     # The specials bracket the words: attended, but on no word slot.
-    assert th.equal(batch.word_ids, th.tensor([[-1, 0, 1, -1]]))
-    assert th.equal(batch.attention_mask, th.tensor([[1.0, 1.0, 1.0, 1.0]]))
-    assert th.equal(batch.mask, th.tensor([[1.0, 1.0]]))
+    assert th.equal(batch.word_ids[0], th.tensor([-1, 0, 1, -1, -1, -1]))
+    assert th.equal(batch.attention_mask[0], th.tensor([1.0, 1.0, 1.0, 1.0, 0, 0]))
+    empty = th.zeros_like(batch.mask)
 
-    # Whatever the selector decides, both specials survive into the predictor.
-    for selection in (th.tensor([[0.0, 0.0]]), th.tensor([[1.0, 0.0]])):
-        spread = model.to_subtokens(selection, batch)
-        assert spread[0, 0] == 1.0 and spread[0, -1] == 1.0
+    model = Registry.from_key(GRU_FR)
+    model.eval()
+    assert model.to_subtokens(empty, batch).sum() == 0
+    with th.no_grad():
+        logits = model.predict(batch, empty)
+    assert th.equal(logits[0], logits[1]), "an empty highlight told two inputs apart"
+
+    model.predictor_special_tokens = True
+    spread = model.to_subtokens(empty, batch)
+    assert spread[0, 0] == 1.0 and spread[0, 3] == 1.0
+    with th.no_grad():
+        logits = model.predict(batch, empty)
+    assert not th.equal(logits[0], logits[1])
