@@ -36,6 +36,16 @@ An example that gates every entry off leaves an empty union, and the empty-selec
 The predictor then learns that a one-word highlight means the negative class.
 Each ``h_i`` is still conditioned on its own entry, so the selection depends on the knowledge base even though the gate does not reach it.
 
+The input-side selections share their Gumbel noise.
+One draw per word of the input serves all ``M`` pairs.
+Each pair keeps a word with its own probability ``p_i``, and the union keeps it with the largest of them.
+With one draw per pair, the union would keep a word with probability ``1 - prod(1 - p_i)``, which approaches one as ``M`` grows.
+
+On ToS-142 with 28 entries, independent draws made the union keep every word at initialisation.
+The sparsity penalty on the union then drove every pair to keep no word.
+``shared_pair_noise=False`` restores one draw per pair.
+The entry-side selections and the gate keep their own draws.
+
 Training
 --------
 
@@ -78,6 +88,9 @@ Configuration
 -------------
 
 Two keys, one per backbone.
+
+The grounded model is FR with a knowledge base, and it makes FR's two choices.
+It samples the selection at evaluation, and it does not repair an empty selection.
 
 .. code-block:: python
 

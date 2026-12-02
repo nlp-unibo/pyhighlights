@@ -117,10 +117,10 @@ def test_the_union_the_predictor_reads_is_not_gated():
     the size of the selection. Ungated, a negative example carries a full-size
     highlight that can be read beside a positive one.
     """
-    model = grounded()
+    # Read with an argmax: a sampled evaluation would draw a different union
+    # on the second pass whatever the gate did.
+    model = grounded(sample_at_evaluation=False)
     data = batch()
-    # Read at evaluation: `select_activation` is an argmax there, where in
-    # training it samples and a shut gate would reopen now and then.
     model.eval()
 
     output = model(data)
@@ -136,7 +136,7 @@ def test_the_union_the_predictor_reads_is_not_gated():
     shut = next(model(data).unbind(dim=1))
 
     assert shut.knowledge_mask.sum() == 0
-    assert shut.highlight_mask.sum(dim=1).min() > 1
+    assert th.equal(shut.highlight_mask, head.highlight_mask)
 
 
 def test_an_empty_knowledge_set_is_kept_rather_than_repaired():
@@ -168,7 +168,7 @@ def test_repair_keeps_one_position_per_pair_not_one_per_sample():
     Grounded models repair one selection per ``(sample, entry)`` pair, and
     ``select`` goes through the same code, so the two cannot drift.
     """
-    model = grounded()
+    model = grounded(repair_empty_selections=True)
     logits = th.zeros(2, 3, 4, 2)
     logits[..., 1] = th.tensor([1.0, 5.0, 2.0, 0.0])
     valid = th.ones(2, 3, 4)
@@ -189,8 +189,13 @@ def test_the_links_train_the_comparer(tmp_path):
     learns how often each entry fires and stops reading its inputs, which is
     the degeneracy the memory-network treatment of this corpus needed strong
     supervision to avoid.
+
+    With the repair on. The comparer reads what each pair kept, and on this
+    toy batch, without the repair, every pair keeps nothing within the 20
+    steps, so the comparer reads zeros for every entry and cannot separate
+    them.
     """
-    model = grounded()
+    model = grounded(repair_empty_selections=True)
     data = batch()
     model.train()
 
@@ -553,3 +558,41 @@ def test_the_union_logits_agree_with_the_union_mask():
     random = th.randn(3, 4, 5, 2)
     kept = random.argmax(dim=-1).amax(dim=1)
     assert th.equal(union_logits(random).argmax(dim=-1), kept)
+
+
+def test_shared_noise_keeps_each_pair_and_caps_the_union_at_the_likeliest():
+    """One draw per word: nested pairs, and a union as likely as its best pair.
+
+    Margins -1, 0.5 and -3 keep a word with probabilities 0.27, 0.62 and 0.05.
+    Independent draws keep it in the union with 1 - 0.73 * 0.38 * 0.95 = 0.74,
+    and a shared draw with the largest, 0.62.
+    """
+    margins = th.tensor([-1.0, 0.5, -3.0])
+    logits = th.zeros(20000, 3, 1, 2)
+    logits[..., 1] = margins.view(1, 3, 1)
+    union = {}
+    for shared in (True, False):
+        model = grounded(shared_pair_noise=shared)
+        model.train()
+        kept = model.pair_activation(logits)
+        union[shared] = float(kept.amax(dim=1).mean())
+        assert kept.mean(dim=(0, 2)) == pytest.approx(th.sigmoid(margins), abs=0.02)
+        if shared:
+            # A pair keeps the word only if every pair with a larger margin does.
+            assert th.all(kept[:, 0] <= kept[:, 1])
+            assert th.all(kept[:, 2] <= kept[:, 0])
+
+    assert union[True] == pytest.approx(float(th.sigmoid(margins.max())), abs=0.02)
+    assert union[False] == pytest.approx(
+        1 - float(th.prod(1 - th.sigmoid(margins))), abs=0.02
+    )
+
+
+def test_a_grounded_model_selects_as_the_model_it_extends():
+    """FR with a knowledge base: the two choices FR makes, the grounded model makes."""
+    from pyhighlights.configurations.fr import GRUFRConfig
+    from pyhighlights.configurations.grounded import GRUGroundedConfig
+
+    fr, grounded_model = GRUFRConfig.default(), GRUGroundedConfig.default()
+    for field in ("sample_at_evaluation", "repair_empty_selections"):
+        assert getattr(grounded_model, field) == getattr(fr, field), field
