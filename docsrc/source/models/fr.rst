@@ -184,6 +184,11 @@ A replay draws the same masks only on the device type the run tested on, since C
 Differences from the reference implementation
 ---------------------------------------------
 
+The reference implementations read word embeddings, which bring no special tokens.
+A transformer backbone brings ``[CLS]`` and ``[SEP]``, which belong to no word and are never selected.
+The predictor does not read them either, so it reads the highlight alone, as the references do.
+``predictor_special_tokens=True`` keeps them in the predictor's input, as the library did before 0.18.0.
+
 The reference implementations run their GRUs over the padded batch.
 The backward direction then reads the padding before the last word, so a word's state depends on how far the widest document in its batch pads it.
 This library packs every recurrent encoder, so a document is encoded alike in any batch.
