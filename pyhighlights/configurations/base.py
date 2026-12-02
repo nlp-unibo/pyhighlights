@@ -125,6 +125,15 @@ class SPPShapeConfig(Configuration):
             "such repair."
         ),
     )
+    predictor_special_tokens: bool = Param(
+        False,
+        description=(
+            "Whether the predictor reads a transformer's special tokens beside "
+            "the highlight. Off, it reads the highlight alone, so an empty "
+            "highlight carries nothing about the input. On reproduces runs from "
+            "before 0.18.0."
+        ),
+    )
     select_over: Literal["word", "subtoken"] = Param(
         "word",
         description=(

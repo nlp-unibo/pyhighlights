@@ -128,6 +128,7 @@ class SPP(Model[SPPOutput]):
         compact: bool = False,
         sample_at_evaluation: bool = False,
         repair_empty_selections: bool = True,
+        predictor_special_tokens: bool = False,
         select_over: Literal["word", "subtoken"] = "word",
         encoder_lr: float | None = None,
         supervise_highlights: bool = False,
@@ -179,6 +180,12 @@ class SPP(Model[SPPOutput]):
         # them as its own original does.
         self.sample_at_evaluation = sample_at_evaluation
         self.repair_empty_selections = repair_empty_selections
+        # Off by default: a special token is in every input whatever was
+        # selected, so the predictor can read through it what the highlight
+        # left out. A frozen Legal-BERT under a GRU did: on an empty
+        # highlight, its prediction followed the clause's length. On, it
+        # reproduces runs from before 0.18.0.
+        self.predictor_special_tokens = predictor_special_tokens
 
         # Supervision is a setting, not a variant: the same model key runs
         # unsupervised or guided by the annotation. The guided run is the
@@ -331,17 +338,23 @@ class SPP(Model[SPPOutput]):
         dropped word is dropped, which is what makes the exported highlight
         exactly the predictor's input rather than an approximation of it.
 
-        A special token belongs to no word and is always kept: it is not
-        content, so it is never a choice, but the encoder was pretrained
-        reading it.
+        A special token belongs to no word, so it is never a choice, and the
+        predictor does not read it either: the predictor reads the highlight
+        and nothing else, as a recurrent backbone over words does. An empty
+        highlight is then an empty input, which every backbone pools to the
+        same zeros. ``predictor_special_tokens`` keeps the specials in, as
+        this library did before 0.18.0, for an encoder that has to read them.
+        The selector's encoder reads them in either case.
         """
         if self.select_over == "subtoken" or data.word_ids is None:
             return selection
         word_ids = data.word_ids
         index = word_ids.clamp_min(0)
-        spread = selection.gather(1, index)
+        spread = selection.gather(1, index) * (word_ids >= 0)
+        if not self.predictor_special_tokens:
+            return spread
         special = (word_ids < 0) & data.attention().bool()
-        return th.where(special, th.ones_like(spread), spread * (word_ids >= 0))
+        return th.where(special, th.ones_like(spread), spread)
 
     def generator_parameters(self) -> List[th.nn.Parameter]:
         """Everything that proposes a highlight: selectors and their backbones.
@@ -524,8 +537,8 @@ class SPP(Model[SPPOutput]):
         backbone = self.predictor_backbone if backbone is None else backbone
         predictor = self.predictor if predictor is None else predictor
         selection = self.selection_valid(data).to(highlight_mask.dtype) * highlight_mask
-        # Onto the axis the encoder reads, where a special token is always
-        # attended and a dropped word is gone in every piece of itself.
+        # Onto the axis the encoder reads, where a dropped word is gone in
+        # every piece of itself.
         prediction_mask = self.to_subtokens(selection, data)
         attention = data.attention().to(prediction_mask.dtype)
         if self.compact:
