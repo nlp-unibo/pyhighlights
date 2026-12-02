@@ -102,8 +102,14 @@ class GroundedSPP(SPP):
     class.
     """
 
-    def __init__(self, comparer: RegistrationKey[SPPComparer], **kwargs):
+    def __init__(
+        self,
+        comparer: RegistrationKey[SPPComparer],
+        shared_pair_noise: bool = True,
+        **kwargs,
+    ):
         super().__init__(**kwargs)
+        self.shared_pair_noise = shared_pair_noise
         if len(self.selectors) != 1:
             raise ValueError("GroundedSPP requires exactly one selector")
         self.comparer = Registry.from_key(
@@ -214,7 +220,7 @@ class GroundedSPP(SPP):
         entry_pair_valid = entry_valid.unsqueeze(0).expand(*shape, entry_width)
         pair_mask = self.repair_empty(
             pair_logits,
-            self.select_activation(pair_logits) * pair_valid,
+            self.pair_activation(pair_logits) * pair_valid,
             pair_valid,
         )
         entry_mask = self.repair_empty(
@@ -234,6 +240,30 @@ class GroundedSPP(SPP):
             ),
         )
         return pair_logits, pair_mask, entry_mask, scores
+
+    def pair_activation(self, pair_logits: th.Tensor) -> th.Tensor:
+        """The input-side selection of every pair, ``[B, M, T]``.
+
+        With ``shared_pair_noise``, one Gumbel draw per word of the input
+        serves all ``M`` pairs. Each pair still keeps a word with its own
+        probability, since its logits are its own. What the shared draw
+        changes is the union: a word is in it exactly when the pair with the
+        largest keep margin keeps it, so its probability is the largest of
+        the pairs' rather than ``1 - prod(1 - p_i)``. With independent draws
+        the union of many pairs keeps nearly every word at initialisation,
+        and the sparsity term on it drives every pair towards keeping
+        nothing. Without the flag, every pair draws its own noise, as
+        :meth:`select_activation` does.
+        """
+        if not self.shared_pair_noise or not (
+            self.training or self.sample_at_evaluation
+        ):
+            return self.select_activation(pair_logits)
+        # The noise `gumbel_softmax` draws, on a pair axis of one.
+        gumbels = -th.empty_like(pair_logits[:, :1]).exponential_().log()
+        soft = th.softmax((pair_logits + gumbels) / self.temperature, dim=-1)
+        hard = th.nn.functional.one_hot(soft.argmax(dim=-1), soft.shape[-1])
+        return (hard.to(soft.dtype) - soft.detach() + soft)[..., 1]
 
     def forward(self, data: InputData) -> GroundedSPPOutput:
         knowledge = self.knowledge()

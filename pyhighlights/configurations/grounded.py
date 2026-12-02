@@ -64,6 +64,30 @@ class GRUGroundedConfig(SPPModelConfig):
     """
 
     name: str = Param("grounded")
+    sample_at_evaluation: bool = Param(
+        True,
+        description=(
+            "Whether validation and test sample the hard Gumbel selection rather "
+            "than take the argmax. As FR, the model this one extends with a "
+            "knowledge base."
+        ),
+    )
+    repair_empty_selections: bool = Param(
+        False,
+        description=(
+            "Whether a pair whose selection kept no word keeps its highest-"
+            "scoring word instead. Off, as in FR, the model this one extends "
+            "with a knowledge base."
+        ),
+    )
+    shared_pair_noise: bool = Param(
+        True,
+        description=(
+            "Whether one Gumbel draw per input word serves every knowledge "
+            "entry's pair, so that the union keeps a word with the probability "
+            "of its likeliest pair instead of growing with the number of entries."
+        ),
+    )
     comparer: RegistrationKey[
         "pyhighlights.components.models.spp.grounded.SPPComparer"
     ] = Param(
