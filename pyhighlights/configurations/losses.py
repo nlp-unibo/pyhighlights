@@ -25,6 +25,8 @@ from pyhighlights.configurations.keys import (
     KNOWLEDGE_SUPERVISION_LOSS,
     MASKED_BCE,
     MASKED_CROSS_ENTROPY,
+    PAIR_CONTIGUITY_LOSS,
+    PAIR_SPARSITY_LOSS,
     REMAINING_DISCREPANCY_LOSS,
     SPARSITY_LOSS,
     SPARSITY_PENALTY,
@@ -284,6 +286,25 @@ class ContiguityLossConfig(LossConfig):
     loss: RegistrationKey["torch.nn.Module"] = Param(CONTIGUITY_PENALTY)
     inputs: List[str] = Param(["highlight_mask", "mask"])
     coefficient: float = Param(2.0, ge=0.0)
+
+
+@register_class(key=PAIR_SPARSITY_LOSS, component=LOSS_COMPONENT)
+class PairSparsityLossConfig(SparsityLossConfig):
+    """The sparsity term of a grounded model, over the union of every pair.
+
+    Each pair's highlight is a subset of that union, so the term bounds every
+    pair. The reported highlight holds the named entries only, and an example
+    that names none would leave every pair unbounded there.
+    """
+
+    inputs: List[str] = Param(["pair_union_mask", "mask"])
+
+
+@register_class(key=PAIR_CONTIGUITY_LOSS, component=LOSS_COMPONENT)
+class PairContiguityLossConfig(ContiguityLossConfig):
+    """The contiguity term of a grounded model, over the union of every pair."""
+
+    inputs: List[str] = Param(["pair_union_mask", "mask"])
 
 
 @register_class(key=DISCREPANCY_LOSS, component=LOSS_COMPONENT)

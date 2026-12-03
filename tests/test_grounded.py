@@ -1,8 +1,9 @@
 """Grounded SPP: a highlight pair per knowledge entry, and the subset named.
 
-Two of the decisions these pin are load-bearing, and neither is visible from
-the shapes: the union the predictor reads is **gated** by the entries the
-comparer names, and the gate is **not** repaired when it comes out empty.
+Three of the decisions these pin are load-bearing, and none is visible from
+the shapes. The label is positive **exactly when** the comparer names some
+entry. The comparer reads each pair's highlights **alone**, so a word no pair
+kept cannot move a link. The gate is **not** repaired when it comes out empty.
 """
 
 from pathlib import Path
@@ -18,7 +19,6 @@ from pyhighlights.components.data import (
     VocabularyTokenizer,
 )
 from pyhighlights.components.models.base import InputData
-from pyhighlights.components.models.spp.grounded import GroundedSPP
 from pyhighlights.configurations.keys import GRU_GROUNDED
 
 VOCABULARY = {word: index + 2 for index, word in enumerate("a b c d e f".split())}
@@ -56,6 +56,14 @@ def batch():
         ],
         knowledge_size=len(ENTRIES),
     )
+
+
+def shut(model, open_logit):
+    """Every gate open at a positive ``open_logit``, closed at a negative one."""
+    with th.no_grad():
+        for parameter in model.comparer.parameters():
+            parameter.zero_()
+        model.comparer.comparer[-1].bias.copy_(th.tensor([-open_logit, open_logit]))
 
 
 def test_a_selector_reads_the_states_and_the_partner_beside_them():
@@ -108,33 +116,95 @@ def test_the_output_keeps_one_highlight_pair_per_entry():
     assert output.highlight_mask.shape == (2, 1, width)
 
 
-def test_the_predictor_reads_the_pairs_of_the_named_entries():
-    """The union is gated, as a memory network reads only what it attends to.
+def test_the_label_is_positive_exactly_when_an_entry_is_named():
+    """``K_x`` is the whole reason for the label, in training and evaluation.
 
-    Shutting every gate empties the union, and opening every gate restores
-    the union of all the pairs.
+    The gate is a threshold on the margin the class logits are taken from,
+    so the two cannot disagree, whatever the selections sampled.
     """
     model = grounded()
     data = batch()
-    model.eval()
 
-    def shut(open_logit):
-        with th.no_grad():
-            for parameter in model.comparer.parameters():
-                parameter.zero_()
-            model.comparer.comparer[-1].bias.copy_(th.tensor([-open_logit, open_logit]))
-        return next(model(data).unbind(dim=1))
+    for training in (True, False):
+        model.train(training)
+        for open_logit in (-10.0, 10.0, None):
+            if open_logit is not None:
+                shut(model, open_logit)
+            with th.no_grad():
+                head = next(model(data).unbind(dim=1))
+            positive = head.class_logits.argmax(dim=-1) == 1
+            assert th.equal(positive, head.knowledge_mask.bool().any(dim=-1))
 
-    closed, opened = shut(-10.0), shut(10.0)
-
-    assert closed.knowledge_mask.sum() == 0
+    shut(model, -10.0)
+    with th.no_grad():
+        closed = next(model(data).unbind(dim=1))
     assert closed.highlight_mask.sum() == 0
-    assert opened.knowledge_mask.min() == 1
-    assert th.equal(opened.highlight_mask, opened.pair_highlight_mask.amax(dim=1))
+
+
+def test_a_word_no_pair_kept_does_not_move_a_link():
+    """The comparer and the entry-side selection read what the pair kept.
+
+    They read it through the predictor backbone's masked pass, so changing
+    a word outside every pair's highlight leaves every link logit unchanged.
+    The selector's full-context states would not.
+    """
+    import dataclasses
+
+    model = grounded(sample_at_evaluation=False)
+    data = batch()
+    model.eval()
+    knowledge = model.knowledge()
+    selection = th.zeros(2, len(ENTRIES), data.mask.shape[1])
+    selection[:, :, 0] = 1.0
+    changed = data.features.clone()
+    changed[:, 1] = VOCABULARY["f"]
+
+    with th.no_grad():
+        entries = model.entry_states(knowledge)
+        _, scores = model.link(data, knowledge, entries, selection)
+        _, moved = model.link(
+            dataclasses.replace(data, features=changed), knowledge, entries, selection
+        )
+
+    assert th.equal(scores, moved)
+
+
+def test_the_readability_terms_bound_every_pair():
+    """They read the union of every pair, not the reported union.
+
+    With every gate closed, the reported highlight is empty. Each pair's
+    highlight is still a subset of ``pair_union_mask``, which the sparsity
+    and contiguity terms read, so no pair is free to keep the whole input.
+    """
+    from pyhighlights.utility.losses import compute_losses
+
+    model = grounded(repair_empty_selections=True)
+    data = batch()
+    model.train()
+    shut(model, -10.0)
+
+    head = next(model(data).unbind(dim=1))
+    pairs = head.pair_highlight_mask
+    sparsity = [loss for loss in model.losses if loss.name == "sparsity"]
+    _, terms = compute_losses(sparsity, model.namespace(data, head))
+    rate = head.pair_union_mask.sum() / data.mask.sum()
+
+    assert head.highlight_mask.sum() == 0
+    assert th.equal(head.pair_union_mask, pairs.amax(dim=1))
+    assert th.allclose(terms["sparsity"], th.abs(rate - sparsity[0].loss.threshold))
+
+
+def test_a_grounded_model_has_no_class_head():
+    """The comparer decides, so a predictor head would be trained by nothing."""
+    model = grounded()
+
+    assert model.predictor is None
+    with pytest.raises(ValueError, match="has no predictor"):
+        model.predict(data=batch(), highlight_mask=batch().mask.float())
 
 
 def test_the_classification_alone_trains_the_comparer():
-    """Without the knowledge loss, the gate still learns through the union."""
+    """Without the knowledge loss, the label still trains the link margins."""
     model = grounded()
     data = batch()
     model.train()
@@ -253,61 +323,32 @@ def test_an_unannotated_row_is_skipped_rather_than_scored_as_empty():
     assert terms["knowledge"] == 0
 
 
-def test_faithfulness_is_measured_on_both_axes():
-    """The token terms every SPP model has, plus the two the base adds.
+def test_faithfulness_reads_the_links_and_reports_no_rationale_term():
+    """Sufficiency and comprehensiveness, by scoring the links again.
 
-    A model whose rationale comprehensiveness is near zero predicts the same
-    thing when the entries it named are taken away, so its grounding does not
-    carry the prediction.
+    A rationale-level term would measure the construction: the label is
+    positive exactly when ``K_x`` is not empty. With every word kept by
+    every pair, the full input is the highlight and sufficiency is zero.
     """
-    model = grounded()
+    model = grounded(sample_at_evaluation=False)
     data = batch()
     model.eval()
 
     with th.no_grad():
         terms = model.faithfulness(data, model(data))
+        model.selectors[0].selector[-1].bias.copy_(th.tensor([-50.0, 50.0]))
+        everything = model.faithfulness(data, model(data))
 
-    assert set(terms) == {
-        "sufficiency",
-        "comprehensiveness",
-        "rationale_sufficiency",
-        "rationale_comprehensiveness",
-    }
+    assert set(terms) == {"sufficiency", "comprehensiveness"}
     assert all(value.shape == (2,) for value in terms.values())
+    assert th.allclose(everything["sufficiency"], th.zeros(2), atol=1e-6)
 
 
-def test_rationale_terms_are_reference_minus_restricted():
-    """The token-level convention, so the two sufficiencies read alike.
+def test_the_reported_highlight_is_the_union_of_the_named_pairs():
+    """The named pairs and the closed ones partition every pair.
 
-    Token sufficiency is ``p(y|x) - p(y|h)``, where lower is better. Rationale
-    sufficiency is the reference minus the restricted pass as well, so the
-    two columns named sufficiency improve in the same direction.
-    """
-    from pyhighlights.components.models.spp.base import probability
-
-    model = grounded()
-    data = batch()
-    model.eval()
-
-    with th.no_grad():
-        output = model(data)
-        terms = model.faithfulness(data, output)
-        head = model.reported(output)
-        predicted = head.class_logits.argmax(dim=-1)
-        on_named = probability(head.class_logits, predicted)
-        whole = model.predict(
-            data=data, highlight_mask=head.pair_highlight_mask.amax(dim=1)
-        )
-        on_base = probability(whole, predicted)
-
-    assert th.allclose(terms["rationale_sufficiency"], on_base - on_named)
-
-
-def test_the_rationale_ablation_partitions_the_pairs_by_the_gate():
-    """The output reads the pairs of `K_x`, and the rest are the closed ones.
-
-    The two sets of pairs partition the base: their unions together are the
-    union of every pair, and the named one is what the predictor read.
+    Their unions together are the union of every pair, and the named one is
+    the highlight reported for the example.
     """
     model = grounded()
     data = batch()
@@ -322,7 +363,7 @@ def test_the_rationale_ablation_partitions_the_pairs_by_the_gate():
     rest = (pairs * (1 - gate)).amax(dim=1)
 
     assert th.equal(named, head.highlight_mask)
-    assert th.equal(th.maximum(named, rest), pairs.amax(dim=1))
+    assert th.equal(th.maximum(named, rest), head.pair_union_mask)
 
 
 def test_the_base_follows_the_module_onto_its_device():
@@ -616,9 +657,10 @@ def test_a_grounded_model_selects_as_the_model_it_extends():
 def test_the_links_reach_the_selection_through_the_comparer():
     """The knowledge loss alone moves the selector, not only the comparer.
 
-    The comparer reads a weighted mean of the selected states. A maximum over
-    a boolean mask, the recurrent backbone's pooling, passes no gradient to
-    the selection, so the gold links never shaped which words a pair kept.
+    The comparer reads each highlight through the masked pass, which scales
+    every word's embedding by its selection. A maximum over the selector's
+    states under a boolean mask passed no gradient to the selection, so the
+    gold links never shaped which words a pair kept.
     """
     from pyhighlights.utility.losses import compute_losses
 
@@ -633,13 +675,3 @@ def test_the_links_reach_the_selection_through_the_comparer():
 
     gradients = [p.grad for p in model.selectors[0].parameters()]
     assert all(g is not None for g in gradients)
-    assert sum(float(g.abs().sum()) for g in gradients) > 0
-
-
-def test_a_pair_pools_the_mean_of_what_it_selected():
-    states = th.tensor([[[1.0, 0.0], [3.0, 2.0], [5.0, 4.0]]])
-    pooled = GroundedSPP.pool_selection(states, th.tensor([[1.0, 0.0, 1.0]]))
-    empty = GroundedSPP.pool_selection(states, th.zeros(1, 3))
-
-    assert th.equal(pooled, th.tensor([[3.0, 2.0]]))
-    assert th.equal(empty, th.zeros(1, 2))

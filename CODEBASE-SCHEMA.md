@@ -61,6 +61,18 @@ The module depends on `pyhighlights.components.models`, `pyhighlights.components
 `pyhighlights/configurations/grat.py` registers `GuidanceGuider` under `GUIDANCE_GUIDER`, the default guider of `GRUGRATConfig`.
 `pyhighlights.components.tasks` calls `GRAT.load_embeddings` from `SPPTask.build_model`.
 
+## pyhighlights/components/models/spp/grounded.py
+
+The module depends on `pyhighlights.components.models.base`, `pyhighlights.components.models.spp.base`, `pyhighlights.components.models.spp.data`, `pyhighlights.components.models.spp.implementations`, `cinnamon.registry`, and `torch`.
+`GroundedSPP` extends `SPP`, builds an `SPPComparer` with `Registry.from_key`, and has no `SPP.predictor`.
+`GroundedSPP.forward` calls `GroundedSPP.pairs`, `bag_logits`, and `union_logits`.
+`GroundedSPP.pairs` calls `GroundedSPP.entry_states`, `SPPBackbone.encode`, `SPPBackbone.pool`, `GroundedSPP.pair_activation`, `SPP.repair_empty`, and `GroundedSPP.link`.
+`GroundedSPP.link` calls `repeated`, `GroundedSPP.read`, `SPP.select_activation`, `SPP.repair_empty`, and `SPPComparer.forward`.
+`GroundedSPP.read` calls `SPP.predict` with an identity predictor.
+`GroundedSPP.faithfulness` calls `GroundedSPP.entry_states`, `GroundedSPP.link`, `bag_logits`, and `probability`.
+`pyhighlights/configurations/grounded.py` registers `EntailmentComparer` and `GroundedSPP`, whose losses include `PAIR_SPARSITY_LOSS` and `PAIR_CONTIGUITY_LOSS` from `pyhighlights/configurations/losses.py`.
+`pyhighlights.components.tasks` calls `GroundedSPP.load_knowledge` from `SPPTask.build_model`.
+
 ## pyhighlights/components/benchmarks.py
 
 The module depends on `pyhighlights.components.tasks` and `cinnamon.registry`.

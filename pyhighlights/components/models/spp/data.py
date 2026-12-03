@@ -43,3 +43,9 @@ class GroundedSPPOutput(SPPOutput):
     pair_highlight_mask: th.Tensor
     #: ``[B, H, M, T_k]``: the knowledge-side highlight of each pair.
     knowledge_highlight_mask: th.Tensor
+    #: ``[B, H, T]``: the union of every pair's input-side highlight, the
+    #: open and the closed ones. The readability penalties bind here, so they
+    #: bound every pair: each pair's highlight is a subset of this union.
+    #: ``highlight_mask`` holds the union over the named entries only, and an
+    #: example that names none would leave its pairs unbounded there.
+    pair_union_mask: th.Tensor

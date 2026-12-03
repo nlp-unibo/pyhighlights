@@ -122,7 +122,7 @@ class SPP(Model[SPPOutput]):
         selectors: Union[
             RegistrationKey[SPPSelector], List[RegistrationKey[SPPSelector]]
         ],
-        predictor: RegistrationKey[SPPPredictor],
+        predictor: RegistrationKey[SPPPredictor] | None,
         predictor_backbone: RegistrationKey[SPPBackbone] | None = None,
         temperature: float = 1.0,
         compact: bool = False,
@@ -216,10 +216,17 @@ class SPP(Model[SPPOutput]):
             if predictor_backbone is not None
             else self.selector_backbones[0]
         )
-        self.predictor = Registry.from_key(
-            predictor,
-            expected_type=SPPPredictor,
-            input_size=self.predictor_backbone.output_size,
+        # None for a model that decides without a class head over the pooled
+        # highlight. ``GroundedSPP`` decides from its comparer, and reads the
+        # highlight through the predictor backbone alone.
+        self.predictor = (
+            Registry.from_key(
+                predictor,
+                expected_type=SPPPredictor,
+                input_size=self.predictor_backbone.output_size,
+            )
+            if predictor is not None
+            else None
         )
         self.temperature = temperature
         # One rate for the encoders and another for everything above them.
@@ -377,7 +384,8 @@ class SPP(Model[SPPOutput]):
         The counterpart of :meth:`generator_parameters`, and the same caveat
         about frozen parameters applies.
         """
-        return [*self.predictor_backbone.parameters(), *self.predictor.parameters()]
+        head = self.predictor.parameters() if self.predictor is not None else ()
+        return [*self.predictor_backbone.parameters(), *head]
 
     def encoder_ids(self) -> Set[int]:
         """Which parameters live inside a backbone.
@@ -536,6 +544,8 @@ class SPP(Model[SPPOutput]):
         """
         backbone = self.predictor_backbone if backbone is None else backbone
         predictor = self.predictor if predictor is None else predictor
+        if predictor is None:
+            raise ValueError(f"{self.name} has no predictor to read a highlight with")
         selection = self.selection_valid(data).to(highlight_mask.dtype) * highlight_mask
         # Onto the axis the encoder reads, where a dropped word is gone in
         # every piece of itself.
