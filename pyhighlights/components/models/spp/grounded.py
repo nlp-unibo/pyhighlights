@@ -32,19 +32,26 @@ from pyhighlights.components.models.spp.data import GroundedSPPOutput
 from pyhighlights.components.models.spp.implementations import mlp
 
 
-def union_logits(pair_logits: th.Tensor) -> th.Tensor:
-    """The logits of the union, ``[B, T, 2]`` from ``[B, M, T, 2]``.
+def union_logits(pair_logits: th.Tensor, gate: th.Tensor) -> th.Tensor:
+    """The logits of the gated union, ``[B, T, 2]`` from ``[B, M, T, 2]``.
 
-    Both logits of a word come from the pair with the largest keep margin, so
-    their argmax keeps a word exactly when some pair's argmax keeps it. A
-    maximum per class would mix pairs, and a loss on the union would then
-    train an entry's pair to keep a word that entry does not concern. The
-    empty-selection repair can still keep a word no pair's argmax keeps.
+    Both logits of a word come from the open pair with the largest keep
+    margin, so their argmax keeps a word exactly when some open pair's argmax
+    keeps it. A maximum per class would mix pairs, and a loss on the union
+    would then train an entry's pair to keep a word that entry does not
+    concern. A word no open pair reaches, because every gate of its example
+    is closed, gets a drop logit far above its keep logit.
     """
-    margin = pair_logits[..., 1] - pair_logits[..., 0]
+    closed = gate.detach() <= 0
+    margin = (pair_logits[..., 1] - pair_logits[..., 0]).masked_fill(
+        closed.unsqueeze(-1), -th.inf
+    )
     keeper = margin.argmax(dim=1, keepdim=True).unsqueeze(-1)
     index = keeper.expand(-1, -1, -1, pair_logits.shape[-1])
-    return pair_logits.gather(1, index).squeeze(1)
+    kept = pair_logits.gather(1, index).squeeze(1)
+    nothing = closed.all(dim=1).view(-1, 1, 1)
+    dropped = th.stack([kept[..., 0], kept[..., 0] - 1e4], dim=-1)
+    return th.where(nothing, dropped, kept)
 
 
 class SPPComparer(th.nn.Module, abc.ABC):
@@ -97,9 +104,11 @@ class GroundedSPP(SPP):
     :meth:`load_knowledge` and is encoded once per step, so the cost is two
     encoder passes per batch whatever ``M`` is.
 
-    What the predictor reads is the **ungated** union of the input-side
-    highlights. :meth:`forward` explains why gating it fails on the majority
-    class.
+    What the predictor reads is the union of the input-side highlights of
+    the entries the gate names, as a memory network reads the memories it
+    attends to. The gate is a hard Gumbel over the comparer's logits with a
+    straight-through gradient, so the classification trains the comparer
+    as well as the knowledge loss, and without that loss it trains it alone.
     """
 
     def __init__(
@@ -147,22 +156,21 @@ class GroundedSPP(SPP):
             self._knowledge = self._knowledge.to(self.device)
         return self._knowledge
 
-    def pool_selection(
-        self, states: th.Tensor, selection: th.Tensor, backbone: SPPBackbone
-    ) -> th.Tensor:
-        """One vector per pair, over the positions that pair selected.
+    @staticmethod
+    def pool_selection(states: th.Tensor, selection: th.Tensor) -> th.Tensor:
+        """One vector per pair: the mean of the states that pair selected.
 
-        The pair axis folds into the batch, because pooling is the backbone's
-        own operation, a maximum for a recurrent encoder and a masked mean for
-        a transformer, and it reads one sequence axis. Reimplementing it here
-        would give the comparer a different summary than the predictor sees.
+        A mean rather than the backbone's own pooling, so that the knowledge
+        loss reaches the selection. A recurrent backbone pools with a maximum
+        over a boolean mask, which passes no gradient to the mask: the gold
+        links then trained the comparer and the encoder but never which words
+        a pair selects. The weighted mean is differentiable in the selection,
+        and its value is the mean of the selected states, since the forward
+        selection is 0 or 1. A pair that selected nothing pools to zeros. The
+        predictor still reads the union with the backbone's own pooling.
         """
-        *leading, width = selection.shape
-        pooled = backbone.pool(
-            states.reshape(-1, width, states.shape[-1]),
-            selection.reshape(-1, width),
-        )
-        return pooled.reshape(*leading, -1)
+        weights = selection.unsqueeze(-1)
+        return (states * weights).sum(dim=-2) / weights.sum(dim=-2).clamp_min(1)
 
     def pairs(
         self, data: InputData, knowledge: InputData
@@ -231,12 +239,10 @@ class GroundedSPP(SPP):
 
         scores = self.comparer(
             self.pool_selection(
-                states.unsqueeze(1).expand(*shape, width, size), pair_mask, backbone
+                states.unsqueeze(1).expand(*shape, width, size), pair_mask
             ),
             self.pool_selection(
-                entries.unsqueeze(0).expand(*shape, entry_width, size),
-                entry_mask,
-                backbone,
+                entries.unsqueeze(0).expand(*shape, entry_width, size), entry_mask
             ),
         )
         return pair_logits, pair_mask, entry_mask, scores
@@ -275,18 +281,13 @@ class GroundedSPP(SPP):
         # a reason for every one of them.
         gate = self.select_activation(scores)
 
-        # Ungated, and that is the decision the rest of this model rests on.
-        # Gating the union collapses on the majority class. An example that
-        # gates everything off leaves an empty union, the token-level repair
-        # rescues exactly one word, and the predictor learns that one word
-        # means negative. The label would be decided by the size of the selection,
-        # which is the degeneracy select-then-predict exists to avoid. Ungated,
-        # every example carries a full-size highlight under one sparsity
-        # target, so a negative one can be read beside a positive one and
-        # compared. Each `h_i` is still conditioned on its own entry, so the
-        # selection is knowledge-shaped even though the gate does not reach it.
-        highlight_mask = pair_mask.amax(dim=1)
-        highlight_logits = union_logits(pair_logits)
+        # Gated: only the pairs of the entries the gate names reach the
+        # predictor. The gate is straight-through, so the classification
+        # reaches the comparer through it. An example that names no entry
+        # reads an empty union, which a predictor pools to the same zeros for
+        # every input.
+        highlight_mask = (pair_mask * gate.unsqueeze(-1)).amax(dim=1)
+        highlight_logits = union_logits(pair_logits, gate)
 
         return GroundedSPPOutput(
             class_logits=self.predict(
@@ -322,11 +323,10 @@ class GroundedSPP(SPP):
         predicts the same thing when the entries it named are taken away, so
         its grounding does not carry the prediction.
 
-        The union the predictor reads is ungated, so restricting the base
-        restricts which pairs enter that union. The ablation is over which
-        entries are present, not over a gate. ``p(y_hat | x, K)`` is the
-        model's own output and is read off ``output_data`` rather than
-        recomputed.
+        The predictor reads the pairs of ``K_x``, so ``p(y_hat | x, K_x)`` is
+        the model's own output and is read off ``output_data``. The other two
+        passes restrict which pairs enter the union: every pair for ``K``, and
+        the pairs of the entries the gate closed for ``K \\ K_x``.
 
         An example that named nothing leaves the first union empty, which the
         backbones pool to zeros. That measures a model that grounded the
@@ -338,9 +338,9 @@ class GroundedSPP(SPP):
         pairs = head.pair_highlight_mask
 
         predicted = head.class_logits.argmax(dim=-1)
-        on_base = probability(head.class_logits, predicted)
-        on_named = probability(
-            self.predict(data=input_data, highlight_mask=(pairs * gate).amax(dim=1)),
+        on_named = probability(head.class_logits, predicted)
+        on_base = probability(
+            self.predict(data=input_data, highlight_mask=pairs.amax(dim=1)),
             predicted,
         )
         on_rest = probability(

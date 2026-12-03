@@ -29,12 +29,12 @@ The registered comparer, ``EntailmentComparer``, is an MLP over ``[u; v; u - v; 
 The ``u - v`` term makes the score directed, because an input instantiates an entry rather than resembling it.
 A hard Gumbel over the comparer's two logits gives the gate, which names the subset ``K_x`` of entries the input instantiates.
 
-The predictor reads the union of the input-side highlights over all entries.
-The union is not gated by ``K_x``.
-A gated union fails on the majority class.
-An example that gates every entry off leaves an empty union, and the empty-selection repair keeps one word of it.
-The predictor then learns that a one-word highlight means the negative class.
-Each ``h_i`` is still conditioned on its own entry, so the selection depends on the knowledge base even though the gate does not reach it.
+The predictor reads the union of the input-side highlights of the entries the gate names.
+This is how a memory network reads only the memories it attends to.
+The gate is a hard Gumbel with a straight-through gradient, so the classification loss trains the comparer through the union.
+With the knowledge loss, the gold links train the comparer as well.
+Without it, the comparer learns from the classification alone, and the links it names are latent.
+An example whose gates are all closed reads an empty union, which the predictor pools to the same zeros for every input.
 
 The input-side selections share their Gumbel noise.
 One draw per word of the input serves all ``M`` pairs.
@@ -71,7 +71,8 @@ The knowledge axis adds two terms, written with ``K`` for the whole base and ``K
 
 Both follow the token-level convention of reference minus restricted.
 Lower rationale sufficiency is better, and higher rationale comprehensiveness is better.
-Since the union is ungated, restricting the base restricts which pairs enter the union.
+The model's own output reads ``K_x``.
+The passes for ``K`` and ``K \ K_x`` recompute the union over every pair and over the pairs of the closed entries.
 
 Implementation
 --------------

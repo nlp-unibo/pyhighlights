@@ -1,8 +1,8 @@
 """Grounded SPP: a highlight pair per knowledge entry, and the subset named.
 
 Two of the decisions these pin are load-bearing, and neither is visible from
-the shapes: the union the predictor
-reads is **ungated**, and the gate is **not** repaired when it comes out empty.
+the shapes: the union the predictor reads is **gated** by the entries the
+comparer names, and the gate is **not** repaired when it comes out empty.
 """
 
 from pathlib import Path
@@ -18,6 +18,7 @@ from pyhighlights.components.data import (
     VocabularyTokenizer,
 )
 from pyhighlights.components.models.base import InputData
+from pyhighlights.components.models.spp.grounded import GroundedSPP
 from pyhighlights.configurations.keys import GRU_GROUNDED
 
 VOCABULARY = {word: index + 2 for index, word in enumerate("a b c d e f".split())}
@@ -107,36 +108,46 @@ def test_the_output_keeps_one_highlight_pair_per_entry():
     assert output.highlight_mask.shape == (2, 1, width)
 
 
-def test_the_union_the_predictor_reads_is_not_gated():
-    """The decision the model rests on, and the one shapes cannot show.
+def test_the_predictor_reads_the_pairs_of_the_named_entries():
+    """The union is gated, as a memory network reads only what it attends to.
 
-    Gating the union would leave an example that instantiates nothing with an
-    empty highlight, which the token-level repair rescues to exactly one word.
-    Every negative example would then carry a one-word highlight and the
-    predictor would learn that one word means negative: the label decided by
-    the size of the selection. Ungated, a negative example carries a full-size
-    highlight that can be read beside a positive one.
+    Shutting every gate empties the union, and opening every gate restores
+    the union of all the pairs.
     """
-    # Read with an argmax: a sampled evaluation would draw a different union
-    # on the second pass whatever the gate did.
-    model = grounded(sample_at_evaluation=False)
+    model = grounded()
     data = batch()
     model.eval()
 
-    output = model(data)
-    head = next(output.unbind(dim=1))
+    def shut(open_logit):
+        with th.no_grad():
+            for parameter in model.comparer.parameters():
+                parameter.zero_()
+            model.comparer.comparer[-1].bias.copy_(th.tensor([-open_logit, open_logit]))
+        return next(model(data).unbind(dim=1))
 
-    assert th.equal(head.highlight_mask, head.pair_highlight_mask.amax(dim=1))
+    closed, opened = shut(-10.0), shut(10.0)
 
-    # Force every gate shut: the union must not move.
-    with th.no_grad():
-        for parameter in model.comparer.parameters():
-            parameter.zero_()
-        model.comparer.comparer[-1].bias.copy_(th.tensor([10.0, -10.0]))
-    shut = next(model(data).unbind(dim=1))
+    assert closed.knowledge_mask.sum() == 0
+    assert closed.highlight_mask.sum() == 0
+    assert opened.knowledge_mask.min() == 1
+    assert th.equal(opened.highlight_mask, opened.pair_highlight_mask.amax(dim=1))
 
-    assert shut.knowledge_mask.sum() == 0
-    assert th.equal(shut.highlight_mask, head.highlight_mask)
+
+def test_the_classification_alone_trains_the_comparer():
+    """Without the knowledge loss, the gate still learns through the union."""
+    model = grounded()
+    data = batch()
+    model.train()
+    model.losses = th.nn.ModuleList(
+        [loss for loss in model.losses if loss.name != "knowledge"]
+    )
+
+    loss, _ = model.compute_loss(input_data=data, output_data=model(data))
+    loss.backward()
+
+    gradients = [p.grad for p in model.comparer.parameters()]
+    assert all(g is not None for g in gradients)
+    assert sum(float(g.abs().sum()) for g in gradients) > 0
 
 
 def test_an_empty_knowledge_set_is_kept_rather_than_repaired():
@@ -158,8 +169,6 @@ def test_an_empty_knowledge_set_is_kept_rather_than_repaired():
     head = next(model(data).unbind(dim=1))
 
     assert head.knowledge_mask.sum() == 0
-    # Every pair still selected something, which is what keeps the union whole.
-    assert head.pair_highlight_mask.sum(dim=-1).min() >= 1
 
 
 def test_repair_keeps_one_position_per_pair_not_one_per_sample():
@@ -285,22 +294,20 @@ def test_rationale_terms_are_reference_minus_restricted():
         terms = model.faithfulness(data, output)
         head = model.reported(output)
         predicted = head.class_logits.argmax(dim=-1)
-        on_base = probability(head.class_logits, predicted)
-        gate = head.knowledge_mask.unsqueeze(-1)
-        named = model.predict(
-            data=data, highlight_mask=(head.pair_highlight_mask * gate).amax(dim=1)
+        on_named = probability(head.class_logits, predicted)
+        whole = model.predict(
+            data=data, highlight_mask=head.pair_highlight_mask.amax(dim=1)
         )
-        on_named = probability(named, predicted)
+        on_base = probability(whole, predicted)
 
     assert th.allclose(terms["rationale_sufficiency"], on_base - on_named)
 
 
-def test_the_rationale_ablation_is_over_entries_not_over_a_gate():
-    """Restricting the base restricts which pairs enter the union.
+def test_the_rationale_ablation_partitions_the_pairs_by_the_gate():
+    """The output reads the pairs of `K_x`, and the rest are the closed ones.
 
-    The union is ungated, so `K` against `K \\ K_x` is a different set of
-    pairs rather than a gate switched off, and the two ablations have to
-    partition the pairs between them.
+    The two sets of pairs partition the base: their unions together are the
+    union of every pair, and the named one is what the predictor read.
     """
     model = grounded()
     data = batch()
@@ -314,7 +321,8 @@ def test_the_rationale_ablation_is_over_entries_not_over_a_gate():
     named = (pairs * gate).amax(dim=1)
     rest = (pairs * (1 - gate)).amax(dim=1)
 
-    assert th.equal(th.maximum(named, rest), head.highlight_mask)
+    assert th.equal(named, head.highlight_mask)
+    assert th.equal(th.maximum(named, rest), pairs.amax(dim=1))
 
 
 def test_the_base_follows_the_module_onto_its_device():
@@ -540,24 +548,31 @@ def test_knowledge_weights_are_read_off_the_split_not_typed():
 
 
 def test_the_union_logits_agree_with_the_union_mask():
-    """Both logits of a word come from the pair that most wants to keep it.
+    """Both logits of a word come from the open pair that most wants to keep it.
 
     A maximum per class mixed pairs: one pair keeping a word at `[1, 2]` and
     another dropping it at `[5, -5]` gave `[5, 2]`, which reads as a drop of
     a word the union keeps, and a supervised loss on it moved the second pair.
+    A closed pair takes no part, and an example with every gate closed drops
+    every word.
     """
     from pyhighlights.components.models.spp.grounded import union_logits
 
     pairs = th.tensor([[[[1.0, 2.0]], [[5.0, -5.0]]]], requires_grad=True)
-    union = union_logits(pairs)
+    union = union_logits(pairs, th.ones(1, 2))
     assert union.tolist() == [[[1.0, 2.0]]]
 
     th.nn.functional.cross_entropy(union.view(-1, 2), th.tensor([1])).backward()
     assert pairs.grad[0, 1].abs().sum() == 0
 
+    shut = union_logits(pairs.detach(), th.tensor([[0.0, 1.0]]))
+    assert shut.argmax(dim=-1).tolist() == [[0]]
+    assert union_logits(pairs.detach(), th.zeros(1, 2)).argmax(dim=-1).tolist() == [[0]]
+
     random = th.randn(3, 4, 5, 2)
-    kept = random.argmax(dim=-1).amax(dim=1)
-    assert th.equal(union_logits(random).argmax(dim=-1), kept)
+    gate = (th.rand(3, 4) > 0.5).float()
+    kept = (random.argmax(dim=-1) * gate.unsqueeze(-1)).amax(dim=1)
+    assert th.equal(union_logits(random, gate).argmax(dim=-1), kept)
 
 
 def test_shared_noise_keeps_each_pair_and_caps_the_union_at_the_likeliest():
@@ -596,3 +611,35 @@ def test_a_grounded_model_selects_as_the_model_it_extends():
     fr, grounded_model = GRUFRConfig.default(), GRUGroundedConfig.default()
     for field in ("sample_at_evaluation", "repair_empty_selections"):
         assert getattr(grounded_model, field) == getattr(fr, field), field
+
+
+def test_the_links_reach_the_selection_through_the_comparer():
+    """The knowledge loss alone moves the selector, not only the comparer.
+
+    The comparer reads a weighted mean of the selected states. A maximum over
+    a boolean mask, the recurrent backbone's pooling, passes no gradient to
+    the selection, so the gold links never shaped which words a pair kept.
+    """
+    from pyhighlights.utility.losses import compute_losses
+
+    model = grounded()
+    data = batch()
+    model.train()
+    knowledge = [loss for loss in model.losses if loss.name == "knowledge"]
+
+    output = next(model(data).unbind(dim=1))
+    loss, _ = compute_losses(knowledge, model.namespace(data, output))
+    loss.backward()
+
+    gradients = [p.grad for p in model.selectors[0].parameters()]
+    assert all(g is not None for g in gradients)
+    assert sum(float(g.abs().sum()) for g in gradients) > 0
+
+
+def test_a_pair_pools_the_mean_of_what_it_selected():
+    states = th.tensor([[[1.0, 0.0], [3.0, 2.0], [5.0, 4.0]]])
+    pooled = GroundedSPP.pool_selection(states, th.tensor([[1.0, 0.0, 1.0]]))
+    empty = GroundedSPP.pool_selection(states, th.zeros(1, 3))
+
+    assert th.equal(pooled, th.tensor([[3.0, 2.0]]))
+    assert th.equal(empty, th.zeros(1, 2))
