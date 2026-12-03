@@ -11,9 +11,10 @@ them a given input instantiates, which is a discrete and checkable output.
 
 For every pair ``(x, k_i)`` a highlight pair ``(h_i, h_k_i)`` is extracted: the
 words of the input that match the entry, and the words of the entry that match
-the input. A comparer scores each pair, and those scores name the subset
-``K_x``. The predictor reads the union of the input-side highlights and
-classifies from that alone, so the select-then-predict guarantee is unchanged.
+what the input's highlight kept. A comparer reads the two highlights and names
+the subset ``K_x``. The example is positive exactly when ``K_x`` is not empty,
+so the named entries and their highlight pairs are the whole reason for the
+label.
 
 :doc:`/models/grounded` describes the model in full.
 """
@@ -21,6 +22,7 @@ classifies from that alone, so the select-then-predict guarantee is unchanged.
 from __future__ import annotations
 
 import abc
+import dataclasses
 from typing import Dict, List, Tuple
 
 import torch as th
@@ -32,19 +34,62 @@ from pyhighlights.components.models.spp.data import GroundedSPPOutput
 from pyhighlights.components.models.spp.implementations import mlp
 
 
-def union_logits(pair_logits: th.Tensor) -> th.Tensor:
-    """The logits of the union, ``[B, T, 2]`` from ``[B, M, T, 2]``.
+def bag_logits(scores: th.Tensor) -> th.Tensor:
+    """Class logits ``[B, 2]`` from link logits ``[B, M, 2]``.
 
-    Both logits of a word come from the pair with the largest keep margin, so
-    their argmax keeps a word exactly when some pair's argmax keeps it. A
-    maximum per class would mix pairs, and a loss on the union would then
-    train an entry's pair to keep a word that entry does not concern. The
-    empty-selection repair can still keep a word no pair's argmax keeps.
+    The positive logit is the largest link margin and the negative logit is
+    zero. The positive class therefore wins exactly when some margin is
+    positive, which is exactly when some gate is open. A noisy-OR,
+    ``1 - prod(1 - p_i)``, approaches one as ``M`` grows, and it can call an
+    example positive while every gate is closed.
     """
-    margin = pair_logits[..., 1] - pair_logits[..., 0]
+    best = (scores[..., 1] - scores[..., 0]).amax(dim=1)
+    return th.stack([th.zeros_like(best), best], dim=-1)
+
+
+def repeated(data: InputData, times: int, interleave: bool) -> InputData:
+    """Every tensor field of ``data``, repeated along the batch axis.
+
+    Interleaved, ``[x_0, x_0, x_1, x_1]``, for the batch beside every entry.
+    Tiled, ``[k_0, k_1, k_0, k_1]``, for the base beside every example. Both
+    put the pair ``(b, i)`` at row ``b * M + i``.
+    """
+
+    def repeat(tensor: th.Tensor) -> th.Tensor:
+        if interleave:
+            return tensor.repeat_interleave(times, dim=0)
+        return tensor.repeat(times, *[1] * (tensor.dim() - 1))
+
+    return dataclasses.replace(
+        data,
+        **{
+            name: repeat(value)
+            for name, value in vars(data).items()
+            if isinstance(value, th.Tensor)
+        },
+    )
+
+
+def union_logits(pair_logits: th.Tensor, gate: th.Tensor) -> th.Tensor:
+    """The logits of the gated union, ``[B, T, 2]`` from ``[B, M, T, 2]``.
+
+    Both logits of a word come from the open pair with the largest keep
+    margin, so their argmax keeps a word exactly when some open pair's argmax
+    keeps it. A maximum per class would mix pairs, and a loss on the union
+    would then train an entry's pair to keep a word that entry does not
+    concern. A word no open pair reaches, because every gate of its example
+    is closed, gets a drop logit far above its keep logit.
+    """
+    closed = gate.detach() <= 0
+    margin = (pair_logits[..., 1] - pair_logits[..., 0]).masked_fill(
+        closed.unsqueeze(-1), -th.inf
+    )
     keeper = margin.argmax(dim=1, keepdim=True).unsqueeze(-1)
     index = keeper.expand(-1, -1, -1, pair_logits.shape[-1])
-    return pair_logits.gather(1, index).squeeze(1)
+    kept = pair_logits.gather(1, index).squeeze(1)
+    nothing = closed.all(dim=1).view(-1, 1, 1)
+    dropped = th.stack([kept[..., 0], kept[..., 0] - 1e4], dim=-1)
+    return th.where(nothing, dropped, kept)
 
 
 class SPPComparer(th.nn.Module, abc.ABC):
@@ -97,9 +142,13 @@ class GroundedSPP(SPP):
     :meth:`load_knowledge` and is encoded once per step, so the cost is two
     encoder passes per batch whatever ``M`` is.
 
-    What the predictor reads is the **ungated** union of the input-side
-    highlights. :meth:`forward` explains why gating it fails on the majority
-    class.
+    The model has no class head. The comparer reads both highlights of a
+    pair through the predictor backbone's masked pass, so a word a pair did
+    not select reaches no state the comparer sees. Its link margins name
+    ``K_x``, and :func:`bag_logits` makes the example positive exactly when
+    ``K_x`` is not empty. The classification loss and the knowledge loss
+    both train the comparer through those margins. Without the knowledge
+    loss, the links it names are latent.
     """
 
     def __init__(
@@ -117,6 +166,15 @@ class GroundedSPP(SPP):
             expected_type=SPPComparer,
             input_size=self.selector_backbone.output_size,
         )
+        # An entry's highlight is selected beside the predictor backbone's
+        # reading of the input's highlight, at the width the selector was
+        # built for.
+        if self.predictor_backbone.output_size != self.selector_backbone.output_size:
+            raise ValueError(
+                "GroundedSPP needs a predictor backbone as wide as its selector "
+                f"backbone, and has {self.predictor_backbone.output_size} and "
+                f"{self.selector_backbone.output_size}"
+            )
         # Not a buffer and not a parameter. The base is text the corpus already
         # ships, so a checkpoint carrying it would store a copy of the corpus
         # and refuse to load into a run configured with a different one. It is
@@ -147,49 +205,48 @@ class GroundedSPP(SPP):
             self._knowledge = self._knowledge.to(self.device)
         return self._knowledge
 
-    def pool_selection(
-        self, states: th.Tensor, selection: th.Tensor, backbone: SPPBackbone
-    ) -> th.Tensor:
-        """One vector per pair, over the positions that pair selected.
-
-        The pair axis folds into the batch, because pooling is the backbone's
-        own operation, a maximum for a recurrent encoder and a masked mean for
-        a transformer, and it reads one sequence axis. Reimplementing it here
-        would give the comparer a different summary than the predictor sees.
-        """
-        *leading, width = selection.shape
-        pooled = backbone.pool(
-            states.reshape(-1, width, states.shape[-1]),
-            selection.reshape(-1, width),
+    def entry_states(self, knowledge: InputData) -> th.Tensor:
+        """The base's word states, ``[M, T_k, D]``, read by the selector backbone."""
+        return self.to_words(
+            self.selector_backbone.encode(
+                knowledge.features, self.encoder_mask(knowledge)
+            ),
+            knowledge,
         )
-        return pooled.reshape(*leading, -1)
+
+    def read(self, data: InputData, selection: th.Tensor) -> th.Tensor:
+        """One pooled state per pair, ``[B, M, D]``, from its highlight alone.
+
+        The predictor backbone's masked pass, which every SPP predictor reads
+        through. ``data`` holds one row per pair, at ``b * M + i``.
+        """
+        batch, count, width = selection.shape
+        pooled = self.predict(
+            data=data,
+            highlight_mask=selection.reshape(batch * count, width),
+            predictor=th.nn.Identity(),
+        )
+        return pooled.view(batch, count, -1)
 
     def pairs(
         self, data: InputData, knowledge: InputData
     ) -> Tuple[th.Tensor, th.Tensor, th.Tensor, th.Tensor]:
         """Highlight pairs for every ``(x, k_i)``, and the logits behind them.
 
-        Two encoder passes: the batch once and the base once. Everything after
-        them is a head over states already computed, which is what makes
-        scoring all ``M`` entries affordable and a retrieval step unnecessary.
+        Each input-side highlight is selected beside the entry's pooled state.
+        :meth:`link` selects the entry-side highlights and scores the pairs.
         """
         backbone, selector = self.selector_backbone, self.selectors[0]
 
         states = self.to_words(
             backbone.encode(data.features, self.encoder_mask(data)), data
         )
-        entries = self.to_words(
-            backbone.encode(knowledge.features, self.encoder_mask(knowledge)),
-            knowledge,
-        )
+        entries = self.entry_states(knowledge)
         valid = self.selection_valid(data)
-        entry_valid = self.selection_valid(knowledge)
-        pooled = backbone.pool(states, valid)
-        entry_pooled = backbone.pool(entries, entry_valid)
+        entry_pooled = backbone.pool(entries, self.selection_valid(knowledge))
 
         batch, width, size = states.shape
-        entries_count, entry_width, _ = entries.shape
-        shape = (batch, entries_count)
+        shape = (batch, entries.shape[0])
 
         # ponytail: the conditioned states are materialised as [B, M, T, 2D],
         # which is B * M * T * 2D * 4 bytes in float32. Chunk over M, or
@@ -199,47 +256,57 @@ class GroundedSPP(SPP):
             th.cat(
                 [
                     states.unsqueeze(1).expand(*shape, width, size),
-                    entry_pooled.view(1, entries_count, 1, size).expand(
-                        *shape, width, size
-                    ),
+                    entry_pooled.view(1, shape[1], 1, size).expand(*shape, width, size),
                 ],
                 dim=-1,
             )
         )
-        entry_logits = selector(
-            th.cat(
-                [
-                    entries.unsqueeze(0).expand(*shape, entry_width, size),
-                    pooled.view(batch, 1, 1, size).expand(*shape, entry_width, size),
-                ],
-                dim=-1,
-            )
-        )
-
         pair_valid = valid.unsqueeze(1).expand(*shape, width)
-        entry_pair_valid = entry_valid.unsqueeze(0).expand(*shape, entry_width)
         pair_mask = self.repair_empty(
             pair_logits,
             self.pair_activation(pair_logits) * pair_valid,
             pair_valid,
         )
+        entry_mask, scores = self.link(data, knowledge, entries, pair_mask)
+        return pair_logits, pair_mask, entry_mask, scores
+
+    def link(
+        self,
+        data: InputData,
+        knowledge: InputData,
+        entries: th.Tensor,
+        pair_mask: th.Tensor,
+    ) -> Tuple[th.Tensor, th.Tensor]:
+        """Entry-side highlights and link logits, from the input-side highlights.
+
+        An entry's highlight is selected beside the reading of its pair's
+        input-side highlight, not beside the whole input. What the entry-side
+        selection and the comparer know of the input is what the pair kept.
+        """
+        batch, count, _ = pair_mask.shape
+        entry_width, size = entries.shape[1:]
+        shape = (batch, count, entry_width)
+
+        read = self.read(repeated(data, count, interleave=True), pair_mask)
+        entry_logits = self.selectors[0](
+            th.cat(
+                [
+                    entries.unsqueeze(0).expand(*shape, size),
+                    read.unsqueeze(2).expand(*shape, read.shape[-1]),
+                ],
+                dim=-1,
+            )
+        )
+        entry_valid = self.selection_valid(knowledge).unsqueeze(0).expand(*shape)
         entry_mask = self.repair_empty(
             entry_logits,
-            self.select_activation(entry_logits) * entry_pair_valid,
-            entry_pair_valid,
+            self.select_activation(entry_logits) * entry_valid,
+            entry_valid,
         )
-
         scores = self.comparer(
-            self.pool_selection(
-                states.unsqueeze(1).expand(*shape, width, size), pair_mask, backbone
-            ),
-            self.pool_selection(
-                entries.unsqueeze(0).expand(*shape, entry_width, size),
-                entry_mask,
-                backbone,
-            ),
+            read, self.read(repeated(knowledge, batch, interleave=False), entry_mask)
         )
-        return pair_logits, pair_mask, entry_mask, scores
+        return entry_mask, scores
 
     def pair_activation(self, pair_logits: th.Tensor) -> th.Tensor:
         """The input-side selection of every pair, ``[B, M, T]``.
@@ -268,89 +335,59 @@ class GroundedSPP(SPP):
     def forward(self, data: InputData) -> GroundedSPPOutput:
         knowledge = self.knowledge()
         pair_logits, pair_mask, entry_mask, scores = self.pairs(data, knowledge)
+        margin = scores[..., 1] - scores[..., 0]
 
-        # The gate keeps `select_activation` and drops the empty-selection
-        # repair that comes with it: an empty knowledge set is the correct
-        # answer for an example nothing explains, and repairing it would invent
-        # a reason for every one of them.
-        gate = self.select_activation(scores)
-
-        # Ungated, and that is the decision the rest of this model rests on.
-        # Gating the union collapses on the majority class. An example that
-        # gates everything off leaves an empty union, the token-level repair
-        # rescues exactly one word, and the predictor learns that one word
-        # means negative. The label would be decided by the size of the selection,
-        # which is the degeneracy select-then-predict exists to avoid. Ungated,
-        # every example carries a full-size highlight under one sparsity
-        # target, so a negative one can be read beside a positive one and
-        # compared. Each `h_i` is still conditioned on its own entry, so the
-        # selection is knowledge-shaped even though the gate does not reach it.
-        highlight_mask = pair_mask.amax(dim=1)
-        highlight_logits = union_logits(pair_logits)
+        # Thresholded rather than sampled, so that an entry is named exactly
+        # when its margin is positive, and the label from `bag_logits` agrees
+        # with `K_x` on every example. The comparer learns through the margins
+        # directly, so the gate carries no gradient. It is not repaired when
+        # it comes out empty: an empty set is the answer for a negative example.
+        gate = (margin > 0).to(margin.dtype)
 
         return GroundedSPPOutput(
-            class_logits=self.predict(
-                data=data, highlight_mask=highlight_mask
-            ).unsqueeze(1),
-            highlight_logits=highlight_logits.unsqueeze(1),
-            highlight_mask=highlight_mask.unsqueeze(1),
+            class_logits=bag_logits(scores).unsqueeze(1),
+            highlight_logits=union_logits(pair_logits, gate).unsqueeze(1),
+            highlight_mask=(pair_mask * gate.unsqueeze(-1)).amax(dim=1).unsqueeze(1),
             knowledge_logits=scores.unsqueeze(1),
-            knowledge_score=(scores[..., 1] - scores[..., 0]).unsqueeze(1),
+            knowledge_score=margin.unsqueeze(1),
             knowledge_mask=gate.unsqueeze(1),
             knowledge_valid=th.ones_like(gate).unsqueeze(1),
             pair_highlight_mask=pair_mask.unsqueeze(1),
             knowledge_highlight_mask=entry_mask.unsqueeze(1),
+            pair_union_mask=pair_mask.amax(dim=1).unsqueeze(1),
         )
 
     def faithfulness(
         self, input_data: InputData, output_data: GroundedSPPOutput
     ) -> Dict[str, th.Tensor]:
-        """Token-level terms, and the two the knowledge axis adds.
+        """Per-sample sufficiency and comprehensiveness, read through the links.
 
-        Writing ``K`` for the whole base and ``K_x`` for the entries the model
-        named:
+        The decision is whether some entry links, so both reference passes
+        score the links again with every pair's input-side highlight replaced.
+        ``p(y_hat | x)`` replaces it with the whole input, and the complement
+        with what the pair left out. The entry-side highlights are selected
+        again, because they are selected beside the input-side ones.
 
-        .. code-block:: text
-
-           rationale sufficiency       = p(y_hat | x, K) - p(y_hat | x, K_x)
-           rationale comprehensiveness = p(y_hat | x, K) - p(y_hat | x, K \\ K_x)
-
-        Both follow the token-level convention of
-        :mod:`pyhighlights.components.faithfulness`: reference minus
-        restricted. Lower sufficiency is better, and higher comprehensiveness
-        is better. A model whose rationale comprehensiveness is near zero
-        predicts the same thing when the entries it named are taken away, so
-        its grounding does not carry the prediction.
-
-        The union the predictor reads is ungated, so restricting the base
-        restricts which pairs enter that union. The ablation is over which
-        entries are present, not over a gate. ``p(y_hat | x, K)`` is the
-        model's own output and is read off ``output_data`` rather than
-        recomputed.
-
-        An example that named nothing leaves the first union empty, which the
-        backbones pool to zeros. That measures a model that grounded the
-        example in nothing, and is not a case to repair.
+        No rationale-level term is reported. The label is positive exactly
+        when ``K_x`` is not empty, so restricting the base to ``K_x`` keeps the
+        decision, and restricting it to ``K \\ K_x`` keeps only closed
+        entries. Both terms would measure that construction, not the model.
         """
-        terms = super().faithfulness(input_data, output_data)
         head = self.reported(output_data)
-        gate = head.knowledge_mask.unsqueeze(-1)
-        pairs = head.pair_highlight_mask
-
         predicted = head.class_logits.argmax(dim=-1)
-        on_base = probability(head.class_logits, predicted)
-        on_named = probability(
-            self.predict(data=input_data, highlight_mask=(pairs * gate).amax(dim=1)),
-            predicted,
-        )
-        on_rest = probability(
-            self.predict(
-                data=input_data, highlight_mask=(pairs * (1 - gate)).amax(dim=1)
-            ),
-            predicted,
-        )
+        knowledge = self.knowledge()
+        entries = self.entry_states(knowledge)
+        pairs = head.pair_highlight_mask
+        valid = self.selection_valid(input_data).to(pairs.dtype)
+        valid = valid.unsqueeze(1).expand_as(pairs)
+
+        def on(selection: th.Tensor) -> th.Tensor:
+            _, scores = self.link(input_data, knowledge, entries, selection)
+            return probability(bag_logits(scores), predicted)
+
+        on_highlight = probability(head.class_logits, predicted)
+        on_full = on(valid)
         return {
-            **terms,
-            "rationale_sufficiency": on_base - on_named,
-            "rationale_comprehensiveness": on_base - on_rest,
+            "sufficiency": on_full - on_highlight,
+            "comprehensiveness": on_full - on(valid * (1 - pairs)),
         }

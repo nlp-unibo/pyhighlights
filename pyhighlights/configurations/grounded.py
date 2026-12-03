@@ -8,12 +8,12 @@ from cinnamon.registry import RegistrationKey, register_class
 from pyhighlights.configurations.base import SPPModelConfig
 from pyhighlights.configurations.keys import (
     CLASSIFICATION_LOSS,
-    CONTIGUITY_LOSS,
     ENTAILMENT_COMPARER,
     GRU_GROUNDED,
     KNOWLEDGE_LOSS,
     KNOWLEDGE_SPARSITY_LOSS,
-    SPARSITY_LOSS,
+    PAIR_CONTIGUITY_LOSS,
+    PAIR_SPARSITY_LOSS,
     TRANSFORMER_BACKBONE,
     TRANSFORMER_GROUNDED,
 )
@@ -50,12 +50,12 @@ class EntailmentComparerConfig(Configuration):
 class GRUGroundedConfig(SPPModelConfig):
     """Select-then-predict grounded in a corpus's knowledge base.
 
-    Four terms rather than three. The classification and the two readability
-    penalties are the ones every SPP model carries, over the union of the
-    per-entry highlights. The fourth scores which entries were named, against
-    the gold links, and it is what separates this from an unsupervised run:
-    without it the comparer learns how often each entry fires and stops
-    reading its inputs.
+    Four terms rather than three. The classification scores the label that
+    the named entries give. The two readability penalties are the ones every
+    SPP model carries, over the union of every pair's input-side highlight,
+    so they bound each pair. The fourth scores which entries were named,
+    against the gold links. Without it, the comparer learns the links from
+    the classification alone, and they are latent.
 
     The knowledge sparsity term is registered and left out of the default
     list: its target is the mean share of a base that one example
@@ -64,6 +64,15 @@ class GRUGroundedConfig(SPPModelConfig):
     """
 
     name: str = Param("grounded")
+    predictor: (
+        RegistrationKey["pyhighlights.components.models.spp.base.SPPPredictor"] | None
+    ) = Param(
+        None,
+        description=(
+            "None: the comparer decides, and the label is positive exactly when "
+            "some knowledge entry is named."
+        ),
+    )
     sample_at_evaluation: bool = Param(
         True,
         description=(
@@ -98,7 +107,7 @@ class GRUGroundedConfig(SPPModelConfig):
         ),
     )
     losses: List[RegistrationKey["pyhighlights.utility.losses.Loss"]] = Param(
-        [CLASSIFICATION_LOSS, SPARSITY_LOSS, CONTIGUITY_LOSS, KNOWLEDGE_LOSS]
+        [CLASSIFICATION_LOSS, PAIR_SPARSITY_LOSS, PAIR_CONTIGUITY_LOSS, KNOWLEDGE_LOSS]
     )
 
 
