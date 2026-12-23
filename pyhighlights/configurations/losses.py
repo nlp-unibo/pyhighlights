@@ -329,6 +329,7 @@ class RemainingDiscrepancyLossConfig(DiscrepancyLossConfig):
     inputs: List[str] = Param(["complement_class_logits", "full_class_logits"])
     coefficient: float = Param(
         -1.0,
+        ge=None,
         description=(
             "Weight of the term in the total loss. Negative, because this is the "
             "one term a model maximizes."
